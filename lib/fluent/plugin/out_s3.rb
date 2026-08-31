@@ -166,6 +166,12 @@ module Fluent::Plugin
     config_param :checksum_algorithm, :string, default: nil
     desc "Indicates the algorithm you want Amazon S3 to use to create the checksum for the object (CRC32,CRC32C,SHA1,SHA256)"
     config_param :s3_metadata, :hash, default: nil
+    desc "Object Lock retention mode to apply to each uploaded object (GOVERNANCE or COMPLIANCE). Requires a bucket with Object Lock enabled"
+    config_param :object_lock_mode, :enum, list: [:GOVERNANCE, :COMPLIANCE], default: nil
+    desc "How long each uploaded object is protected by Object Lock, counted from the upload time (e.g. 30d)"
+    config_param :object_lock_retention_period, :time, default: nil
+    desc "Apply an Object Lock legal hold to each uploaded object (ON or OFF)"
+    config_param :object_lock_legal_hold_status, :enum, list: [:ON, :OFF], default: nil
     config_section :bucket_lifecycle_rule, param_name: :bucket_lifecycle_rules, multi: true do
       desc "A unique ID for this rule"
       config_param :id, :string
@@ -238,6 +244,10 @@ module Fluent::Plugin
           log.warn "Set 'check_object false' and s3_object_key_format is not specified. Use '%{path}/%{time_slice}_%{hms_slice}.%{file_extension}' for s3_object_key_format"
           @s3_object_key_format = "%{path}/%{time_slice}_%{hms_slice}.%{file_extension}"
         end
+      end
+
+      if @object_lock_mode.nil? ^ @object_lock_retention_period.nil?
+        raise Fluent::ConfigError, "object_lock_mode and object_lock_retention_period parameters must be specified together"
       end
 
       check_s3_path_safety(conf)
@@ -381,6 +391,11 @@ module Fluent::Plugin
         put_options[:grant_write_acp] = @grant_write_acp if @grant_write_acp
         put_options[:checksum_algorithm] = @checksum_algorithm if @checksum_algorithm
         put_options[:tagging] = @tagging if @tagging
+        if @object_lock_mode
+          put_options[:object_lock_mode] = @object_lock_mode.to_s
+          put_options[:object_lock_retain_until_date] = Time.now + @object_lock_retention_period
+        end
+        put_options[:object_lock_legal_hold_status] = @object_lock_legal_hold_status.to_s if @object_lock_legal_hold_status
 
         if @s3_metadata
           put_options[:metadata] = {}

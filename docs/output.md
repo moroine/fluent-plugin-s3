@@ -463,6 +463,79 @@ Given a threshold to treat events as delay, output warning logs if delayed event
 
 The S3 tag-set for the object. The tag-set must be encoded as URL Query parameters. (For example, "Key1=Value1").
 
+## Object Lock
+
+Amazon S3 [Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)
+protects an uploaded object from being deleted or overwritten until its retention
+period expires.
+
+**For most users this is better configured on the bucket than in this plugin.**
+Enabling Object Lock with a *default retention* on the bucket locks every object
+at upload time with no plugin configuration at all, and objects that are already
+locked are unaffected by later changes to that default. Denying
+`s3:PutBucketObjectLockConfiguration` through IAM - ideally an AWS Organizations
+SCP that a single compromised account administrator cannot override - keeps that
+default from being weakened.
+
+The parameters below are for the case where the fluentd configuration is managed
+more strictly than the bucket (through IaC or CI, for example). The plugin then
+asserts the lock itself, so new objects stay protected even if the bucket default
+is changed or removed. They are disabled by default.
+
+:warning: **`COMPLIANCE` mode is irreversible.** Before using it, be sure that:
+
+* Nobody can delete or overwrite a locked object version before its retention
+  expires - not an administrator, not the AWS account root user, not AWS support.
+* A retention period can only be **extended**, never shortened. A typo such as
+  `36500d` instead of `365d` cannot be undone.
+* You pay to store every locked version for the whole retention period, even if
+  the data turns out to be worthless. This matters most for the long retentions
+  that logs tend to use.
+* The bucket cannot be deleted while it still holds locked objects.
+
+Start with `GOVERNANCE`, which a user holding `s3:BypassGovernanceRetention` can
+override, and move to `COMPLIANCE` once the retention period has proven right.
+
+### Requirements
+
+Object Lock must already be enabled on the bucket. It can only be enabled when
+the bucket is created, and it requires (and turns on) versioning. `auto_create_bucket
+true` creates a plain bucket, so the plugin cannot create a suitable one for you:
+create the bucket first, or every upload will fail with `InvalidRequest`.
+
+    aws s3api create-bucket --bucket my-logs --object-lock-enabled-for-bucket
+
+Since the bucket is versioned, `overwrite true` no longer replaces an object. It
+writes a new version and leaves the previous one locked, and billed, until that
+version's retention expires.
+
+## object_lock_mode
+
+The Object Lock retention mode applied to each uploaded object, `GOVERNANCE` or
+`COMPLIANCE`. Default is `nil`, which applies no retention. Must be specified
+together with `object_lock_retention_period`.
+
+## object_lock_retention_period
+
+How long each uploaded object is protected, counted from the moment it is
+uploaded rather than from the time of the events it contains. Accepts fluentd's
+time format (`30d`, `24h`); express years as days, for example `365d`. Must be
+specified together with `object_lock_mode`.
+
+## object_lock_legal_hold_status
+
+Set to `ON` to place a legal hold on each uploaded object, or `OFF`. Default is
+`nil`, which applies no legal hold. A legal hold blocks deletion for an
+indefinite period, independently of any retention period, until someone holding
+`s3:PutObjectLegalHold` removes it.
+
+    <match **>
+      @type s3
+      s3_bucket my-logs
+      object_lock_mode GOVERNANCE
+      object_lock_retention_period 30d
+    </match>
+
 ## \<bucket_lifecycle_rule\> section
 
 Specify one or more lifecycle rules for the bucket

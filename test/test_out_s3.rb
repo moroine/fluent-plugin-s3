@@ -188,6 +188,46 @@ class S3OutputTest < Test::Unit::TestCase
       assert_equal "id='3456789012'", d.instance.grant_write_acp
     end
 
+    def test_configure_with_object_lock
+      conf = CONFIG.clone
+      conf << "\nobject_lock_mode COMPLIANCE\nobject_lock_retention_period 30d\nobject_lock_legal_hold_status ON\n"
+      d = create_driver(conf)
+      assert_equal :COMPLIANCE, d.instance.object_lock_mode
+      assert_equal 30 * 24 * 60 * 60, d.instance.object_lock_retention_period
+      assert_equal :ON, d.instance.object_lock_legal_hold_status
+    end
+
+    def test_configure_without_object_lock
+      d = create_driver
+      assert_nil d.instance.object_lock_mode
+      assert_nil d.instance.object_lock_retention_period
+      assert_nil d.instance.object_lock_legal_hold_status
+    end
+
+    def test_configure_with_object_lock_mode_but_no_retention_period
+      conf = CONFIG.clone
+      conf << "\nobject_lock_mode GOVERNANCE\n"
+      assert_raise Fluent::ConfigError do
+        create_driver(conf)
+      end
+    end
+
+    def test_configure_with_object_lock_retention_period_but_no_mode
+      conf = CONFIG.clone
+      conf << "\nobject_lock_retention_period 30d\n"
+      assert_raise Fluent::ConfigError do
+        create_driver(conf)
+      end
+    end
+
+    def test_configure_with_invalid_object_lock_mode
+      conf = CONFIG.clone
+      conf << "\nobject_lock_mode INVALID\nobject_lock_retention_period 30d\n"
+      assert_raise Fluent::ConfigError do
+        create_driver(conf)
+      end
+    end
+
     CONFIG_WITH_OBJECTKEY_DEFAULT = %[
       s3_object_key_format "%{path}%{time_slice}_%{index}.%{file_extension}"
       aws_key_id test_key_id
@@ -425,6 +465,69 @@ EOC
                    %[2011-01-02T13:14:15Z\ttest\t{"a":2}\n],
                    data
     end
+    FileUtils.rm_f(s3_local_file_path)
+  end
+
+  # Captures the parameters the plugin ends up sending to S3, so that a test can
+  # assert on them. Asserting through rr's argument matching would not work here:
+  # Fluentd logs and retries errors raised while writing a chunk instead of
+  # propagating them, so a mismatched call would never fail the test.
+  # Requires setup_mocks. The capture is on the SDK client rather than on
+  # Aws::S3::Object#put, so what is asserted is what would go over the wire.
+  def setup_put_object_params_capture(s3_local_file_path)
+    captured = {}
+    tempfile = File.new(s3_local_file_path, "w")
+    stub(Tempfile).new("s3-") { tempfile }
+    stub(@s3_client).put_object { |params| captured.replace(params); MockResponse.new({}) }
+    captured
+  end
+
+  def test_write_with_object_lock
+    # Partial mock the S3Bucket, not to make an actual connection to Amazon S3
+    setup_mocks(true)
+    s3_local_file_path = "/tmp/s3-test.txt"
+    put_params = setup_put_object_params_capture(s3_local_file_path)
+
+    config = CONFIG_TIME_SLICE + %[
+      object_lock_mode COMPLIANCE
+      object_lock_retention_period 30d
+      object_lock_legal_hold_status ON
+    ]
+    d = create_time_sliced_driver(config)
+
+    time = event_time("2011-01-02 13:14:15 UTC")
+    # The retention period runs from the upload time, not from the event time
+    upload_time = Time.at(event_time("2011-01-10 03:04:05 UTC").to_i)
+    Timecop.freeze(upload_time) do
+      d.run(default_tag: "test") do
+        d.feed(time, {"a"=>1})
+        d.feed(time, {"a"=>2})
+      end
+    end
+
+    assert_equal "COMPLIANCE", put_params[:object_lock_mode]
+    assert_equal upload_time + 30 * 24 * 60 * 60, put_params[:object_lock_retain_until_date]
+    assert_equal "ON", put_params[:object_lock_legal_hold_status]
+    FileUtils.rm_f(s3_local_file_path)
+  end
+
+  def test_write_without_object_lock
+    setup_mocks(true)
+    s3_local_file_path = "/tmp/s3-test.txt"
+    put_params = setup_put_object_params_capture(s3_local_file_path)
+
+    d = create_time_sliced_driver
+
+    time = event_time("2011-01-02 13:14:15 UTC")
+    d.run(default_tag: "test") do
+      d.feed(time, {"a"=>1})
+    end
+
+    # guards against the assertions below passing because nothing was uploaded
+    assert_equal "application/x-gzip", put_params[:content_type]
+    assert_false put_params.key?(:object_lock_mode)
+    assert_false put_params.key?(:object_lock_retain_until_date)
+    assert_false put_params.key?(:object_lock_legal_hold_status)
     FileUtils.rm_f(s3_local_file_path)
   end
 
